@@ -195,7 +195,7 @@ def conexion():
                COALESCE(m.nombre, 'Sin dato')                                       AS alcaldia_nombre,
                r.estatus,
                r.dias_atencion,
-               least(r.dias_atencion, lim.p99)                                      AS dias_cap,
+               CASE WHEN r.dias_atencion IS NULL THEN NULL ELSE least(r.dias_atencion, lim.p99) END AS dias_cap,
                lim.p99                                                              AS limite_cap,
                r.latitud,
                r.longitud
@@ -482,8 +482,8 @@ def comparar_grupos(cond, clave):
     if dim == "Trimestre":
         mensaje(f"{lento['grupo']} parece el periodo más lento, pero no hay que concluir que mejoró o empeoró el servicio.",
                 f"La mediana va de {rapido['mediana']:.0f} a {lento['mediana']:.0f} días, y el porcentaje de reportes "
-                "concluidos también cambia entre trimestres. Los reportes recientes tuvieron menos tiempo para "
-                "cerrarse, así que se comparan solo los que ya terminaron.")
+                "concluidos cambia mucho entre trimestres (consulta la columna % concluidos). Cada mediana se calcula sobre "
+                "una parte distinta de los reportes, así que los periodos no son del todo comparables.")
     else:
         nombre = "canal" if dim == "Canal" else "alcaldía"
         mensaje(f"Conclusión accionable: revisar primero el {nombre} «{lento['grupo']}».",
@@ -630,8 +630,8 @@ def paso_limpieza():
     })
     izq, der = st.columns([2, 3])
     with izq, st.container(border=True):
-        st.markdown("**Problema real:** las variables viven en escalas muy distintas (el cierre va de 40 a 100 y el "
-                    "volumen en logaritmo de 2 a 5). K-means usa distancias y dejaría que la de mayor escala mande.")
+        st.markdown("**Problema real:** las variables viven en escalas muy distintas (el cierre va de 54 a 98 y el "
+                    "volumen en logaritmo de 2.3 a 4.8). K-means usa distancias y dejaría que la de mayor escala mande.")
         st.markdown("**Técnica:** z-score (media 0, desviación 1). Se aplica a los temas con al menos "
                     f"{minimo} reportes concluidos ({len(temas)} temas).")
         st.markdown("**Por qué no min-max:** los extremos de un solo tema moverían todo el rango; el z-score "
