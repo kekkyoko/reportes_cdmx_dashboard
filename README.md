@@ -1,7 +1,12 @@
 # Reportes ciudadanos de la CDMX · Dashboard 2023
 
 Dashboard en Streamlit (consultas con **DuckDB**) sobre los tiempos de atención de los reportes ciudadanos de la
-Ciudad de México en **2023** (569,362 reportes). Se navega por pasos con los botones **Anterior** y **Siguiente**.
+Ciudad de México en **2023** (569,362 reportes). Tiene dos vistas:
+
+* **Dashboard final** (la página que abre el enlace): recomendación, indicadores, gráficas interactivas, segmentos,
+  mapa y conclusiones, todo en una sola página. El botón **Ir a desarrollo por pasos** abre la otra vista.
+* **Desarrollo por pasos**: un recorrido de 7 pasos con **Anterior / Siguiente**, un selector para saltar a cualquier
+  paso y el botón **Dashboard final** para volver.
 
 **Pregunta de decisión:** ¿a qué temas, canales y alcaldías conviene dar prioridad para reducir los días que tarda
 en concluirse un reporte ciudadano?

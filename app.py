@@ -1,6 +1,7 @@
 """Dashboard: tiempos de atención de los reportes ciudadanos de la CDMX (2023).
 
-Estructura: un recorrido por pasos (Anterior / Siguiente) que cubre la rúbrica:
+Dos vistas: el dashboard final (página de inicio) y el desarrollo por pasos (Anterior / Siguiente
+y selector para saltar a cualquier paso), que cubre la rúbrica:
 U1 situación y datos · U2 estadística descriptiva · U3 limpieza · U4 inferencia ·
 U5 K-means · U6 dashboard con narrativa y recomendación.
 Las consultas pesadas se hacen con DuckDB; SciPy y scikit-learn hacen las pruebas y el K-means.
@@ -286,13 +287,34 @@ def ir(delta):
     st.session_state["subir"] = True  # solo se sube al inicio de la página cuando cambia el paso
 
 
+NOMBRES_PASO = [f"{i + 1} · {n}" for i, (n, _) in enumerate(PASOS)]
+
+
+def saltar(clave):
+    st.session_state["paso"] = NOMBRES_PASO.index(st.session_state[clave])
+    st.session_state["subir"] = True
+
+
+def a_final():
+    st.session_state["vista"] = "final"
+    st.session_state["subir"] = True
+
+
+def a_pasos(n=0):
+    st.session_state["vista"] = "pasos"
+    st.session_state["paso"] = n
+    st.session_state["subir"] = True
+
+
 def encabezado(i):
     nombre, unidad = PASOS[i]
-    st.markdown(
-        f'<div class="eyebrow">Paso {i + 1} de {len(PASOS)} · {unidad} · Reportes ciudadanos CDMX {ANIO}</div>'
-        f'<div class="titulo">{nombre}</div>'
-        f'<div class="progreso"><div style="width:{(i + 1) / len(PASOS) * 100:.0f}%"></div></div>',
-        unsafe_allow_html=True)
+    izq, med, der = st.columns([2.6, 2.8, 1.8], vertical_alignment="bottom")
+    izq.markdown(f'<div class="eyebrow">Paso {i + 1} de {len(PASOS)} · {unidad}</div>'
+                 f'<div class="titulo">{nombre}</div>', unsafe_allow_html=True)
+    med.selectbox("Ir a un paso", NOMBRES_PASO, index=i, key=f"ir{i}", on_change=saltar, args=(f"ir{i}",))
+    der.button("Dashboard final", on_click=a_final, key=f"fin{i}", width="stretch")
+    st.markdown(f'<div class="progreso"><div style="width:{(i + 1) / len(PASOS) * 100:.0f}%"></div></div>',
+                unsafe_allow_html=True)
 
 
 def pie(i):
@@ -404,11 +426,75 @@ def paso_planteamiento():
 
 
 # ================================================================== PASO 2 · Exploración (U2)
+def cercas(e):
+    iqr = e["q3"] - e["q1"]
+    return max(e["q1"] - 1.5 * iqr, 0), e["q3"] + 1.5 * iqr, iqr
+
+
+def graficas_distribucion(e, cond, alto=340):
+    """Histograma y diagrama de caja con la regla de Tukey."""
+    cerca_inf, cerca_sup, _ = cercas(e)
+    izq, der = st.columns([3, 2])
+    hist = consulta(f"""
+        SELECT dias_atencion AS dias, count(*) AS reportes FROM reportes
+        WHERE dias_atencion IS NOT NULL AND dias_atencion <= 90 AND {cond} GROUP BY 1 ORDER BY 1""")
+    fig = px.bar(hist, x="dias", y="reportes", title="Histograma de días de atención (hasta 90 días)",
+                 labels={"dias": "Días", "reportes": "Reportes"})
+    fig.update_traces(marker_color=INDIGO)
+    fig.add_vline(x=e["mediana"], line_dash="dash", line_color=NARANJA, annotation_text=f"Mediana {e['mediana']:.0f}",
+                  annotation_position="top left")
+    fig.add_vline(x=e["media"], line_dash="dot", line_color=PIZARRA, annotation_text=f"Media {e['media']:.1f}",
+                  annotation_position="top right")
+    izq.plotly_chart(estilo(fig, alto), width="stretch", config=CONFIG)
+    fig = go.Figure(go.Box(
+        x=["Todos los reportes"], q1=[e["q1"]], median=[e["mediana"]], q3=[e["q3"]],
+        lowerfence=[cerca_inf], upperfence=[min(e["maximo"], cerca_sup)], marker_color=INDIGO, line={"width": 1.6}))
+    fig.update_layout(title="Diagrama de caja (regla de Tukey)", yaxis_title="Días")
+    fig.add_hline(y=cerca_sup, line_dash="dot", line_color=NARANJA, annotation_text=f"Cerca superior {cerca_sup:.0f}")
+    der.plotly_chart(estilo(fig, alto), width="stretch", config=CONFIG)
+
+
+def comparar_grupos(cond, clave):
+    """Compara la distribución de días entre canales, trimestres o alcaldías."""
+    dim = st.segmented_control("Comparar por", ["Canal", "Trimestre", "Alcaldía"], default="Canal", key=clave) or "Canal"
+    col = {"Canal": "canal", "Trimestre": "trimestre", "Alcaldía": "alcaldia_nombre"}[dim]
+    extra = " AND alcaldia <> 'SIN DATO'" if dim == "Alcaldía" else ""
+    g = consulta(f"""
+        SELECT {col} AS grupo, count(*) AS reportes, count(dias_atencion) AS concluidos,
+               100.0 * count(dias_atencion) / count(*) AS cierre,
+               min(dias_atencion) AS minimo, quantile_cont(dias_atencion, 0.25) AS q1, median(dias_atencion) AS mediana,
+               quantile_cont(dias_atencion, 0.75) AS q3, max(dias_atencion) AS maximo
+        FROM reportes WHERE {cond}{extra} GROUP BY 1 HAVING count(dias_atencion) >= 100""")
+    if g.empty:
+        st.info("No hay grupos con datos suficientes.")
+        return
+    g = g.sort_values("grupo" if dim == "Trimestre" else "mediana")
+    fig = caja(g)
+    fig.update_layout(yaxis_title="Días", title=f"Días de atención por {dim.lower()}")
+    st.plotly_chart(estilo(fig, 380), width="stretch", config=CONFIG)
+    t = g[["grupo", "reportes", "cierre", "q1", "mediana", "q3"]].rename(columns={
+        "grupo": dim, "reportes": "Reportes", "cierre": "% concluidos", "q1": "Q1", "mediana": "Mediana", "q3": "Q3"})
+    st.dataframe(t.style.format({"Reportes": "{:,.0f}", "% concluidos": "{:.0f}%", "Q1": "{:.0f}",
+                                 "Mediana": "{:.0f}", "Q3": "{:.0f}"}), hide_index=True, width="stretch")
+    if len(g) < 2:
+        return
+    lento, rapido = g.loc[g["mediana"].idxmax()], g.loc[g["mediana"].idxmin()]
+    if dim == "Trimestre":
+        mensaje(f"{lento['grupo']} parece el periodo más lento, pero no hay que concluir que mejoró o empeoró el servicio.",
+                f"La mediana va de {rapido['mediana']:.0f} a {lento['mediana']:.0f} días, y el porcentaje de reportes "
+                "concluidos también cambia entre trimestres. Los reportes recientes tuvieron menos tiempo para "
+                "cerrarse, así que se comparan solo los que ya terminaron.")
+    else:
+        nombre = "canal" if dim == "Canal" else "alcaldía"
+        mensaje(f"Conclusión accionable: revisar primero el {nombre} «{lento['grupo']}».",
+                f"Su mediana es de {lento['mediana']:.0f} días, {lento['mediana'] - rapido['mediana']:.0f} más que "
+                f"«{rapido['grupo']}» ({rapido['mediana']:.0f} días). Conviene entender qué hace distinto al más "
+                "rápido y replicarlo.")
+
+
 def paso_exploracion():
     e = estadisticos(COND)
-    iqr = e["q3"] - e["q1"]
-    cerca_sup = e["q3"] + 1.5 * iqr
-    cerca_inf = max(e["q1"] - 1.5 * iqr, 0)
+    _, cerca_sup, iqr = cercas(e)
     n_at = int(consulta(f"SELECT count(*) AS n FROM reportes WHERE dias_atencion > ? AND {COND}", (float(cerca_sup),))["n"].iloc[0])
     pct_at = n_at / e["n"] * 100
 
@@ -425,25 +511,7 @@ def paso_exploracion():
     ])
     st.write("")
 
-    izq, der = st.columns([3, 2])
-    hist = consulta(f"""
-        SELECT dias_atencion AS dias, count(*) AS reportes FROM reportes
-        WHERE dias_atencion IS NOT NULL AND dias_atencion <= 90 AND {COND} GROUP BY 1 ORDER BY 1""")
-    fig = px.bar(hist, x="dias", y="reportes", title="Histograma de días de atención (hasta 90 días)",
-                 labels={"dias": "Días", "reportes": "Reportes"})
-    fig.update_traces(marker_color=INDIGO)
-    fig.add_vline(x=e["mediana"], line_dash="dash", line_color=NARANJA, annotation_text=f"Mediana {e['mediana']:.0f}",
-                  annotation_position="top left")
-    fig.add_vline(x=e["media"], line_dash="dot", line_color=PIZARRA, annotation_text=f"Media {e['media']:.1f}",
-                  annotation_position="top right")
-    izq.plotly_chart(estilo(fig, 340), width="stretch", config=CONFIG)
-
-    fig = go.Figure(go.Box(
-        x=["Todos los reportes"], q1=[e["q1"]], median=[e["mediana"]], q3=[e["q3"]],
-        lowerfence=[cerca_inf], upperfence=[min(e["maximo"], cerca_sup)], marker_color=INDIGO, line={"width": 1.6}))
-    fig.update_layout(title="Diagrama de caja (regla de Tukey)", yaxis_title="Días")
-    fig.add_hline(y=cerca_sup, line_dash="dot", line_color=NARANJA, annotation_text=f"Cerca superior {cerca_sup:.0f}")
-    der.plotly_chart(estilo(fig, 340), width="stretch", config=CONFIG)
+    graficas_distribucion(e, COND)
 
     with st.container(border=True):
         st.markdown("#### Cómo leerlo")
@@ -473,39 +541,7 @@ def paso_exploracion():
                    "el conjunto de datos no incluye el motivo del retraso.")
 
     st.markdown("### Comparar subgrupos y periodos")
-    dim = st.segmented_control("Comparar por", ["Canal", "Trimestre", "Alcaldía"], default="Canal",
-                               key="dim_comp") or "Canal"
-    col = {"Canal": "canal", "Trimestre": "trimestre", "Alcaldía": "alcaldia_nombre"}[dim]
-    extra = " AND alcaldia <> 'SIN DATO'" if dim == "Alcaldía" else ""
-    g = consulta(f"""
-        SELECT {col} AS grupo, count(*) AS reportes, count(dias_atencion) AS concluidos,
-               100.0 * count(dias_atencion) / count(*) AS cierre,
-               min(dias_atencion) AS minimo, quantile_cont(dias_atencion, 0.25) AS q1, median(dias_atencion) AS mediana,
-               quantile_cont(dias_atencion, 0.75) AS q3, max(dias_atencion) AS maximo
-        FROM reportes WHERE {COND}{extra} GROUP BY 1 HAVING count(dias_atencion) >= 100""")
-    if g.empty:
-        st.info("No hay grupos con datos suficientes.")
-    else:
-        g = g.sort_values("grupo" if dim == "Trimestre" else "mediana")
-        fig = caja(g)
-        fig.update_layout(yaxis_title="Días", title=f"Días de atención por {dim.lower()}")
-        st.plotly_chart(estilo(fig, 380), width="stretch", config=CONFIG)
-        t = g[["grupo", "reportes", "cierre", "q1", "mediana", "q3"]].rename(columns={
-            "grupo": dim, "reportes": "Reportes", "cierre": "% concluidos", "q1": "Q1", "mediana": "Mediana", "q3": "Q3"})
-        st.dataframe(t.style.format({"Reportes": "{:,.0f}", "% concluidos": "{:.0f}%", "Q1": "{:.0f}",
-                                     "Mediana": "{:.0f}", "Q3": "{:.0f}"}), hide_index=True, width="stretch")
-        lento, rapido = g.loc[g["mediana"].idxmax()], g.loc[g["mediana"].idxmin()]
-        if dim == "Trimestre":
-            mensaje(f"{lento['grupo']} parece el periodo más lento, pero no hay que concluir que mejoró o empeoró el servicio.",
-                    f"La mediana va de {rapido['mediana']:.0f} a {lento['mediana']:.0f} días, y el porcentaje de reportes "
-                    "concluidos también cambia entre trimestres. Los reportes recientes tuvieron menos tiempo para "
-                    "cerrarse, así que se comparan solo los que ya terminaron.")
-        else:
-            nombre = "canal" if dim == "Canal" else "alcaldía"
-            mensaje(f"Conclusión accionable: revisar primero el {nombre} «{lento['grupo']}».",
-                    f"Su mediana es de {lento['mediana']:.0f} días, {lento['mediana'] - rapido['mediana']:.0f} más que "
-                    f"«{rapido['grupo']}» ({rapido['mediana']:.0f} días). Conviene entender qué hace distinto al más "
-                    "rápido y replicarlo.")
+    comparar_grupos(COND, "dim_comp")
 
 
 # ================================================================== PASO 3 · Limpieza (U3)
@@ -798,6 +834,48 @@ def nombrar(centros):
     return out
 
 
+def dibujar_segmentos(temas, k, mejor, sil, alto=420):
+    """Gráfico de segmentos K-means y una tarjeta con nombre y acción por segmento."""
+    etiquetas, centros = segmentar(temas, k)
+    nombres = nombrar(centros)
+    temas = temas.assign(seg=etiquetas)
+    temas["Segmento"] = temas["seg"].map(lambda s: nombres[s][0])
+
+    orden = temas.groupby("seg")["reportes"].sum().sort_values(ascending=False).index.tolist()
+    colores = {nombres[s][0]: COLORES_SEG[i % len(COLORES_SEG)] for i, s in enumerate(orden)}
+    fig = px.scatter(temas, x="reportes", y="mediana", color="Segmento", hover_name="tema", log_x=True,
+                     color_discrete_map=colores, labels={"reportes": "Reportes del tema (escala log)", "mediana": "Mediana de días"},
+                     title=f"Temas por segmento (k = {k})", size="concluidos", size_max=26)
+    st.plotly_chart(estilo(fig, alto, leyenda=True), width="stretch", config=CONFIG)
+    if k == mejor:
+        st.caption(f"Silueta con k = {k}: {sil[k]:.2f}.")
+    else:
+        st.caption(f"Silueta con k = {k}: {sil[k]:.2f} (el mejor valor entre 3 y 8 es k = {mejor}, con {sil[mejor]:.2f}).")
+
+    total = temas["reportes"].sum()
+    cols = st.columns(min(len(orden), 3))
+    resumen_filas = []
+    for i, s in enumerate(orden):
+        sub = temas[temas["seg"] == s]
+        nombre, desc, acc = nombres[s]
+        ejemplos = ", ".join(sub.sort_values("reportes", ascending=False)["tema"].head(3))
+        color = colores[nombre]
+        with cols[i % len(cols)]:
+            st.markdown(
+                f'<div class="seg"><div style="width:38px;height:6px;border-radius:99px;background:{color};margin-bottom:.7rem"></div>'
+                f'<div class="nombre">{nombre}</div>'
+                f'<div class="meta">{len(sub)} {"tema" if len(sub) == 1 else "temas"} · {sub["reportes"].sum() / total * 100:.0f}% de los reportes · '
+                f'mediana típica {sub["mediana"].median():.0f} días · cierre {sub["cierre"].median():.0f}%</div>'
+                f'<div class="acc">{desc}<br><br><b>Acción:</b> {acc}<br><br>'
+                f'<span class="nota">Ejemplos: {ejemplos}</span></div></div>', unsafe_allow_html=True)
+            st.write("")
+        resumen_filas.append({"segmento": nombre, "tema": ", ".join(sub["tema"]), "temas": len(sub),
+                              "reportes": int(sub["reportes"].sum()), "mediana_tipica": sub["mediana"].median(),
+                              "accion": acc})
+    st.download_button("Descargar segmentos (CSV)", pd.DataFrame(resumen_filas).to_csv(index=False).encode("utf-8"),
+                       "segmentos_temas.csv", "text/csv")
+
+
 def paso_segmentos():
     minimo = st.slider("Mínimo de reportes concluidos por tema", 100, 1000, 200, step=50, key="min_km")
     temas = tabla_temas(COND, minimo)
@@ -830,44 +908,7 @@ def paso_segmentos():
     der.plotly_chart(estilo(fig, 280), width="stretch", config=CONFIG)
 
     k = st.slider("Número de segmentos (k)", 2, min(8, len(temas) - 1), mejor, key="k_km")
-    etiquetas, centros = segmentar(temas, k)
-    nombres = nombrar(centros)
-    temas = temas.assign(seg=etiquetas)
-    temas["Segmento"] = temas["seg"].map(lambda s: nombres[s][0])
-
-    orden = temas.groupby("seg")["reportes"].sum().sort_values(ascending=False).index.tolist()
-    colores = {nombres[s][0]: COLORES_SEG[i % len(COLORES_SEG)] for i, s in enumerate(orden)}
-    fig = px.scatter(temas, x="reportes", y="mediana", color="Segmento", hover_name="tema", log_x=True,
-                     color_discrete_map=colores, labels={"reportes": "Reportes del tema (escala log)", "mediana": "Mediana de días"},
-                     title=f"Temas por segmento (k = {k})", size="concluidos", size_max=26)
-    st.plotly_chart(estilo(fig, 420, leyenda=True), width="stretch", config=CONFIG)
-    if k == mejor:
-        st.caption(f"Silueta con k = {k}: {sil[k]:.2f}.")
-    else:
-        st.caption(f"Silueta con k = {k}: {sil[k]:.2f} (el mejor valor entre 3 y 8 es k = {mejor}, con {sil[mejor]:.2f}).")
-
-    total = temas["reportes"].sum()
-    cols = st.columns(min(len(orden), 3))
-    resumen_filas = []
-    for i, s in enumerate(orden):
-        sub = temas[temas["seg"] == s]
-        nombre, desc, acc = nombres[s]
-        ejemplos = ", ".join(sub.sort_values("reportes", ascending=False)["tema"].head(3))
-        color = colores[nombre]
-        with cols[i % len(cols)]:
-            st.markdown(
-                f'<div class="seg"><div style="width:38px;height:6px;border-radius:99px;background:{color};margin-bottom:.7rem"></div>'
-                f'<div class="nombre">{nombre}</div>'
-                f'<div class="meta">{len(sub)} {"tema" if len(sub) == 1 else "temas"} · {sub["reportes"].sum() / total * 100:.0f}% de los reportes · '
-                f'mediana típica {sub["mediana"].median():.0f} días · cierre {sub["cierre"].median():.0f}%</div>'
-                f'<div class="acc">{desc}<br><br><b>Acción:</b> {acc}<br><br>'
-                f'<span class="nota">Ejemplos: {ejemplos}</span></div></div>', unsafe_allow_html=True)
-            st.write("")
-        resumen_filas.append({"segmento": nombre, "tema": ", ".join(sub["tema"]), "temas": len(sub),
-                              "reportes": int(sub["reportes"].sum()), "mediana_tipica": sub["mediana"].median(),
-                              "accion": acc})
-    st.download_button("Descargar segmentos (CSV)", pd.DataFrame(resumen_filas).to_csv(index=False).encode("utf-8"),
-                       "segmentos_temas.csv", "text/csv")
+    dibujar_segmentos(temas, k, mejor, sil)
 
 
 # ================================================================== PASO 6 · Territorio y tiempo
@@ -910,7 +951,7 @@ def paso_territorio():
 
 
 # ================================================================== PASO 7 · Conclusión (U6)
-def paso_conclusion():
+def paso_conclusion(mostrar_rec=True):
     e = estadisticos(COND)
     med_global = float(e["mediana"])
     temas = tabla_temas(COND, 200)
@@ -925,12 +966,13 @@ def paso_conclusion():
     sin_alc = float(consulta("SELECT 100.0 * avg((alcaldia = 'SIN DATO')::INT) AS p FROM reportes")["p"].iloc[0])
 
     nombres_top = ", ".join(f"«{t}»" for t in prioridad["tema"])
-    st.markdown(
-        f'<div class="rec"><div class="t">Recomendación: concentrar los recursos en {nombres_top}.</div>'
-        f'<div class="d">Son tres de los {len(temas)} temas analizados y reúnen {extra_top / extra_total * 100:.0f}% de los '
-        f'días de espera por encima de la mediana global ({med_global:.0f} días). Reducir su tiempo a esa mediana '
-        f'ahorraría unos {extra_top:,.0f} días de espera acumulados al año (estimación con medianas).</div></div>',
-        unsafe_allow_html=True)
+    if mostrar_rec:
+        st.markdown(
+            f'<div class="rec"><div class="t">Recomendación: concentrar los recursos en {nombres_top}.</div>'
+            f'<div class="d">Son tres de los {len(temas)} temas analizados y reúnen {extra_top / extra_total * 100:.0f}% de los '
+            f'días de espera por encima de la mediana global ({med_global:.0f} días). Reducir su tiempo a esa mediana '
+            f'ahorraría unos {extra_top:,.0f} días de espera acumulados al año (estimación con medianas).</div></div>',
+            unsafe_allow_html=True)
 
     st.markdown("### La historia en cuatro puntos")
     canal_txt = (f"El canal más lento con volumen relevante es «{canales.iloc[0]['canal']}» ({canales.iloc[0]['mediana']:.0f} días) "
@@ -991,10 +1033,96 @@ def paso_conclusion():
             "- Cada resultado escrito en las tarjetas se calcula con los datos; si cambia la decisión del paso 1, el texto se actualiza.")
 
 
+# ================================================================== VISTA FINAL (dashboard interactivo)
+def tarjeta_recomendacion():
+    e = estadisticos(COND)
+    med = float(e["mediana"])
+    t = tabla_temas(COND, 200)
+    t["extra"] = (t["concluidos"] * (t["mediana"] - med)).clip(lower=0)
+    top = t.sort_values("extra", ascending=False).head(3)
+    nombres = ", ".join(f"«{x}»" for x in top["tema"])
+    st.markdown(
+        f'<div class="rec"><div class="t">Recomendación: concentrar los recursos en {nombres}.</div>'
+        f'<div class="d">Son tres de los {len(t)} temas analizados y reúnen {top["extra"].sum() / t["extra"].sum() * 100:.0f}% '
+        f'de los días de espera por encima de la mediana global ({med:.0f} días). Reducir su tiempo a esa mediana '
+        f'ahorraría unos {top["extra"].sum():,.0f} días de espera acumulados al año (estimación con medianas).</div></div>',
+        unsafe_allow_html=True)
+
+
+def sincroniza_excl():
+    st.session_state["excl"] = st.session_state["excl_f"]
+
+
+def vista_final():
+    e = estadisticos(COND)
+    _, cerca_sup, _ = cercas(e)
+    tot = consulta("SELECT count(*) AS n, count(dias_atencion) AS c FROM reportes").iloc[0]
+    n_at = int(consulta(f"SELECT count(*) AS n FROM reportes WHERE dias_atencion > ? AND {COND}", (float(cerca_sup),))["n"].iloc[0])
+
+    izq, der = st.columns([3.6, 1.8], vertical_alignment="bottom")
+    izq.markdown(f'<div class="eyebrow">Dashboard · Reportes ciudadanos CDMX {ANIO}</div>'
+                 '<div class="titulo">¿Qué atender primero para que los reportes se concluyan antes?</div>',
+                 unsafe_allow_html=True)
+    der.button("Ir a desarrollo por pasos", on_click=a_pasos, type="primary", width="stretch", key="a_pasos")
+    st.markdown('<div class="progreso"><div style="width:100%"></div></div>', unsafe_allow_html=True)
+
+    tarjeta_recomendacion()
+
+    st.toggle("Excluir el canal Interoperabilidad Iztapalapa (se cierra el mismo día y distorsiona la comparación)",
+              value=st.session_state.get("excl", True), key="excl_f", on_change=sincroniza_excl)
+    kpis([
+        ("Reportes", n0(tot["n"]), f"año {ANIO}"),
+        ("Concluidos", f"{tot['c'] / tot['n'] * 100:.0f}%", "del total"),
+        ("Mediana", f"{e['mediana']:.0f} días", BASE_TXT),
+        ("Media", f"{e['media']:.1f} días", "jalada por la cola"),
+        ("Atípicos", f"{n_at / e['n'] * 100:.0f}%", f"más de {cerca_sup:.0f} días (Tukey)"),
+    ])
+
+    st.markdown("### 1 · Cuánto tarda un reporte")
+    graficas_distribucion(e, COND, 320)
+
+    st.markdown("### 2 · Dónde está el rezago")
+    comparar_grupos(COND, "dim_final")
+
+    st.markdown("### 3 · Qué temas priorizar")
+    temas = tabla_temas(COND, 200)
+    if len(temas) >= 8:
+        sil = siluetas(temas, True)
+        mejor = int(sil[sil.index >= 3].idxmax())
+        k = st.slider("Número de segmentos (k)", 2, min(8, len(temas) - 1), mejor, key="k_final")
+        dibujar_segmentos(temas, k, mejor, sil, 380)
+        st.caption(f"K-means con volumen, mediana de días y tasa de cierre estandarizados; k = {mejor} elegido por silueta "
+                   f"({sil[mejor]:.2f}).")
+        reg = stats.linregress(temas["ln"], temas["mediana"])
+        kpis([
+            ("Correlación volumen y días", f"r = {reg.rvalue:.2f}", "Pearson, entre temas"),
+            ("Valor p", f"{reg.pvalue:.3f}" if reg.pvalue >= 0.001 else "< 0.001", "regresión simple"),
+            ("Efecto", f"{reg.slope:+.1f} días", "por cada ×10 de volumen"),
+        ])
+        st.caption("Asociación, no causa. Las pruebas t, los supuestos y la limpieza de datos están en el desarrollo por pasos.")
+
+    st.markdown("### 4 · Dónde y cuándo")
+    paso_territorio()
+
+    st.markdown("### 5 · Conclusiones")
+    paso_conclusion(mostrar_rec=False)
+
+    with st.container(border=True):
+        st.markdown("#### Ver el desarrollo completo")
+        st.write("Cada unidad de la rúbrica tiene su propio paso con la explicación y los resultados.")
+        c1, c2, c3 = st.columns(3)
+        c1.button("Planteamiento y datos", on_click=a_pasos, args=(0,), key="v0", width="stretch")
+        c2.button("Limpieza de datos", on_click=a_pasos, args=(2,), key="v2", width="stretch")
+        c3.button("Pruebas de hipótesis", on_click=a_pasos, args=(3,), key="v3", width="stretch")
+
+
 # ================================================================== Ejecución
-paso = st.session_state["paso"]
-encabezado(paso)
-[paso_planteamiento, paso_exploracion, paso_limpieza, paso_inferencia, paso_segmentos, paso_territorio,
- paso_conclusion][paso]()
-pie(paso)
+if st.session_state.get("vista", "final") == "final":
+    vista_final()
+else:
+    paso = st.session_state["paso"]
+    encabezado(paso)
+    [paso_planteamiento, paso_exploracion, paso_limpieza, paso_inferencia, paso_segmentos, paso_territorio,
+     paso_conclusion][paso]()
+    pie(paso)
 subir()
